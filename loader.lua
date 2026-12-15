@@ -53,14 +53,10 @@ function _CHLHelpers.registerClaudeTheme(library)
     }
     local okRegister,registerError=pcall(function() library:AddTheme(theme) end)
     if not okRegister then return false,tostring(registerError) end
-    local okSet,result=pcall(function() return library:SetTheme(CHLISE_UI.ThemeName) end)
-    if not okSet then return false,tostring(result) end
-    local active=type(result)=="table"
-    if not active and type(library.GetCurrentTheme)=="function" then
-        local okCurrent,current=pcall(function() return library:GetCurrentTheme() end)
-        active=okCurrent and current==CHLISE_UI.ThemeName
-    end
-    if not active then return false,"WindUI did not confirm the selected theme" end
+    local okSet,setError=pcall(function() library:SetTheme(CHLISE_UI.ThemeName) end)
+    if not okSet then return false,tostring(setError) end
+    -- WindUI SetTheme commonly returns nil on success; a non-throwing call
+    -- is the supported success signal for this library version.
     CHLISE_UI.ActiveTheme=CHLISE_UI.ThemeName
     return true
 end
