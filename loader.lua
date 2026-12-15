@@ -33,6 +33,61 @@ local CHLISE_UI = {
     ThemeName = "Chlise Claude Orange",
     ActiveTheme = "Dark",
 }
+
+-- WindUI's supported custom-theme contract is the eight color keys below.
+-- Unsupported per-component keys were previously ignored by the library.
+function _CHLHelpers.registerClaudeTheme(library)
+    if type(library)~="table" or type(library.AddTheme)~="function"
+        or type(library.SetTheme)~="function" then
+        return false,"WindUI theme API unavailable"
+    end
+    local theme={
+        Name=CHLISE_UI.ThemeName,
+        Accent=CHLISE_UI.Orange,
+        Background=CHLISE_UI.Background,
+        Outline=CHLISE_UI.Outline,
+        Text=CHLISE_UI.Text,
+        Placeholder=CHLISE_UI.Placeholder,
+        Button=CHLISE_UI.OrangeDeep,
+        Icon=CHLISE_UI.OrangeBright,
+    }
+    local okRegister,registerError=pcall(function() library:AddTheme(theme) end)
+    if not okRegister then return false,tostring(registerError) end
+    local okSet,result=pcall(function() return library:SetTheme(CHLISE_UI.ThemeName) end)
+    if not okSet then return false,tostring(result) end
+    local active=type(result)=="table"
+    if not active and type(library.GetCurrentTheme)=="function" then
+        local okCurrent,current=pcall(function() return library:GetCurrentTheme() end)
+        active=okCurrent and current==CHLISE_UI.ThemeName
+    end
+    if not active then return false,"WindUI did not confirm the selected theme" end
+    CHLISE_UI.ActiveTheme=CHLISE_UI.ThemeName
+    return true
+end
+
+-- Apply white bold typography to current and future WindUI text controls.
+if type(env.ChliseHubTypographyConnections)=="table" then
+    for _,connection in ipairs(env.ChliseHubTypographyConnections) do
+        pcall(function() connection:Disconnect() end)
+    end
+end
+env.ChliseHubTypographyConnections={}
+function _CHLHelpers.applyClaudeTypography(root)
+    if typeof(root)~="Instance" then return end
+    local function styleText(instance)
+        if instance:IsA("TextLabel") or instance:IsA("TextButton") or instance:IsA("TextBox") then
+            pcall(function()
+                instance.Font=Enum.Font.GothamBold
+                instance.TextColor3=CHLISE_UI.Text
+            end)
+        end
+    end
+    styleText(root)
+    for _,instance in ipairs(root:GetDescendants()) do styleText(instance) end
+    local connection=root.DescendantAdded:Connect(styleText)
+    table.insert(env.ChliseHubTypographyConnections,connection)
+end
+
 -- Firefly uses its native world feed and kinematic input.
 if game.GameId==10774900720 then
 local Engine=(function()
@@ -398,42 +453,7 @@ local function startFirefly(env,premium,Engine,createAdapter,Config)
     end
     local function stop(reason) engine:stop(reason) end
     local ui=assert(loadstring(game:HttpGet("https://chlisehub.raznar.uk/ui.lua?ui=20261125-section-design-61")))()
-    local fireflyThemeReady=pcall(function()
-        assert(type(ui.AddTheme)=="function", "WindUI:AddTheme unavailable")
-        ui:AddTheme({
-            Name=CHLISE_UI.ThemeName,
-            Accent=CHLISE_UI.Surface,
-            Background=CHLISE_UI.Background,
-            Outline=CHLISE_UI.Outline,
-            Text=CHLISE_UI.Text,
-            Placeholder=CHLISE_UI.Placeholder,
-            Button=CHLISE_UI.OrangeDeep,
-            Icon=CHLISE_UI.OrangeBright,
-            Dialog=CHLISE_UI.Panel,
-            Primary=CHLISE_UI.Orange,
-            Toggle=CHLISE_UI.Orange,
-            Slider=CHLISE_UI.Orange,
-            Checkbox=CHLISE_UI.Orange,
-            WindowBackground=CHLISE_UI.Background,
-            WindowShadow=CHLISE_UI.OrangeDeep,
-            WindowTopbarTitle=CHLISE_UI.Text,
-            WindowTopbarAuthor=CHLISE_UI.Text,
-            WindowTopbarIcon=CHLISE_UI.OrangeBright,
-            WindowTopbarButtonIcon=CHLISE_UI.OrangeBright,
-            TabBackground=CHLISE_UI.Surface,
-            TabTitle=CHLISE_UI.Text,
-            TabIcon=CHLISE_UI.OrangeBright,
-            ElementBackground=CHLISE_UI.Surface,
-            ElementTitle=CHLISE_UI.Text,
-            ElementDesc=CHLISE_UI.Text,
-            ElementIcon=CHLISE_UI.OrangeBright,
-            PanelBackground=CHLISE_UI.Panel,
-            PanelBackgroundTransparency=0,
-            LabelBackground=CHLISE_UI.Surface,
-            LabelBackgroundTransparency=0,
-        })
-        if type(ui.SetTheme)=="function" then ui:SetTheme(CHLISE_UI.ThemeName) end
-    end)
+    local fireflyThemeReady=_CHLHelpers.registerClaudeTheme(ui)
     local window=ui:CreateWindow({
         Title="ChliseHub",
         Premium=premium,
@@ -453,6 +473,10 @@ local function startFirefly(env,premium,Engine,createAdapter,Config)
     end)
     -- Native input/heartbeat callbacks run at game identity; keep their UI in PlayerGui.
     window.Gui.Parent=player:WaitForChild("PlayerGui")
+    _CHLHelpers.applyClaudeTypography(window.Gui)
+    _CHLHelpers.applyClaudeTypography(ui.ScreenGui)
+    _CHLHelpers.applyClaudeTypography(ui.DropdownGui)
+    _CHLHelpers.applyClaudeTypography(ui.NotificationGui)
     controller.window=window
     env.ChliseHubWindow=window
     function controller.destroy()
@@ -847,23 +871,90 @@ end
 end
 
 _CHLHelpers.playerRecovery={checked=0,errors=0,invalid=0,valid=0}
- function _CHLHelpers.validState(fn)
-    if type(fn) ~= "function" then return false end
+
+-- State readers differ between game builds. Only position is mandatory;
+-- velocity/facing/grounded are optional metadata and are normalized safely.
+function _CHLHelpers.isFiniteStateNumber(value)
+    return type(value)=="number" and value==value
+        and value~=math.huge and value~=-math.huge and math.abs(value)<1000000
+end
+
+function _CHLHelpers.stateSnapshot(fn)
+    if type(fn)~="function" then return nil,"state reader is not a function" end
+    local packed=table.pack(pcall(fn))
+    if not packed[1] then return nil,"call-error: "..tostring(packed[2]):sub(1,220) end
+    local raw,second=packed[2],packed[3]
+    local function field(source,names)
+        if source==nil then return nil end
+        for _,name in ipairs(names) do
+            local ok,value=pcall(function() return source[name] end)
+            if ok and value~=nil then return value end
+        end
+        return nil
+    end
+    local function number(source,names)
+        local value=field(source,names)
+        return _CHLHelpers.isFiniteStateNumber(value) and value or nil
+    end
+
+    local position=field(raw,{"position","Position","pos","Pos","location","Location"})
+    local velocity=field(raw,{"velocity","Velocity","vel","Vel"})
+    local x=number(raw,{"x","X","tileX","TileX","gridX","GridX","worldX","WorldX","px","PX"})
+        or number(position,{"x","X","tileX","TileX"})
+    local y=number(raw,{"y","Y","tileY","TileY","gridY","GridY","worldY","WorldY","py","PY"})
+        or number(position,{"y","Y","tileY","TileY"})
+    if not x and _CHLHelpers.isFiniteStateNumber(raw)
+        and _CHLHelpers.isFiniteStateNumber(second) then
+        x,y=raw,second
+    end
+    if not x or not y then
+        return nil,"position unavailable (x="..type(x)..", y="..type(y)..", result="..type(raw)..")"
+    end
+
+    local snapshot={}
+    if type(raw)=="table" then
+        pcall(function() for key,value in pairs(raw) do snapshot[key]=value end end)
+    end
+    local facing=number(raw,{"facing","Facing","direction","Direction","dir","Dir","face","Face"})
+        or (_CHLHelpers.isFiniteStateNumber(packed[4]) and packed[4] or nil)
+    local vx=number(raw,{"vx","VX","velocityX","VelocityX","speedX","SpeedX"})
+        or number(velocity,{"x","X"})
+        or (_CHLHelpers.isFiniteStateNumber(packed[5]) and packed[5] or nil)
+    local vy=number(raw,{"vy","VY","velocityY","VelocityY","speedY","SpeedY"})
+        or number(velocity,{"y","Y"})
+        or (_CHLHelpers.isFiniteStateNumber(packed[6]) and packed[6] or nil)
+
+    snapshot.x=x
+    snapshot.y=y
+    snapshot.facing=facing and (facing<0 and -1 or 1) or 1
+    snapshot.vx=vx or 0
+    snapshot.vy=vy or 0
+    if snapshot.active==nil then
+        local active=field(raw,{"Active","isActive","IsActive"})
+        snapshot.active=active==nil and true or active
+    end
+    if snapshot.grounded==nil then
+        local grounded=field(raw,{"onGround","OnGround","isGrounded","IsGrounded","groundedState"})
+        if type(grounded)=="boolean" then snapshot.grounded=grounded end
+    end
+    return snapshot
+end
+
+function _CHLHelpers.validState(fn)
+    if type(fn)~="function" then return false end
     local stats=_CHLHelpers.playerRecovery
     stats.checked+=1
-    local ok,s=pcall(fn)
-    if not ok then
-        stats.errors+=1
-        stats.firstError=stats.firstError or tostring(s):sub(1,240)
-        return false
-    end
-    local valid=type(s)=="table" and type(s.x)=="number" and type(s.y)=="number"
-        and type(s.facing)=="number" and type(s.vx)=="number"
-    if valid then stats.valid+=1 else
-        stats.invalid+=1
-        if not stats.firstShape then
-            stats.firstShape=type(s)=="table" and ("x="..type(s.x)..", y="..type(s.y)
-                ..", facing="..type(s.facing)..", vx="..type(s.vx)) or ("result="..type(s))
+    local snapshot,reason=_CHLHelpers.stateSnapshot(fn)
+    local valid=snapshot~=nil and snapshot.active~=false
+    if valid then
+        stats.valid+=1
+    else
+        if type(reason)=="string" and reason:sub(1,12)=="call-error: " then
+            stats.errors+=1
+            stats.firstError=stats.firstError or reason:sub(13,240)
+        else
+            stats.invalid+=1
+            stats.firstShape=stats.firstShape or tostring(reason or "state reader returned inactive data"):sub(1,240)
         end
     end
     return valid
@@ -914,9 +1005,9 @@ return function(missing,stats,en)
     end
     explanation=explanation..tr(' Menu otomatis belum dimuat.',' Automation controls have not loaded.')
     local action=tr('Jika masih loading, tunggu sampai karakter bisa berjalan, lalu jalankan ulang hub.\n'
-        ..'Jika karakter sudah bisa berjalan dan status ini tetap muncul, buka Detail pemeriksaan dan kirim fotonya. Penyebabnya perlu diperiksa dari rincian itu.',
+        ..'Jika karakter sudah bisa berjalan dan status ini tetap muncul, buka Detail pemeriksaan. Rincian format posisi akan dicatat agar adapter bisa disesuaikan.',
         'If the game is loading, wait until the character can move, then run the hub again.\n'
-        ..'If the character can already move and this persists, open Details and share a screenshot. Those details are needed to identify the cause.')
+        ..'If the character can already move and this persists, open Details. The detected position schema will be recorded for adapter compatibility.')
     local details=tr('Belum terbaca: ','Unavailable: ')..table.concat(names,', ')
     if table.find(missing,'Player') then
         details=details..'\n'..tr('Pembaca karakter diperiksa: ','Character readers checked: ')..tostring(stats.checked or 0)
@@ -1338,46 +1429,8 @@ if not ready then
     _CHLHelpers.notifyStep("WindUI diagnostic download", windOK and diagnosticWind ~= nil)
 
     if windOK and diagnosticWind then
-        local diagnosticTheme = "Dark"
-        pcall(function()
-            if type(diagnosticWind.AddTheme) ~= "function" then return end
-            diagnosticWind:AddTheme({
-                Name = "Chlise Claude Orange",
-                Accent = CHLISE_UI.Surface,
-                Background = CHLISE_UI.Background,
-                Outline = CHLISE_UI.Outline,
-                Text = CHLISE_UI.Text,
-                Placeholder = CHLISE_UI.Placeholder,
-                Button = CHLISE_UI.OrangeDeep,
-                Icon = CHLISE_UI.OrangeBright,
-                Dialog = CHLISE_UI.Panel,
-                Primary = CHLISE_UI.Orange,
-                Toggle = CHLISE_UI.Orange,
-                Slider = CHLISE_UI.Orange,
-                Checkbox = CHLISE_UI.Orange,
-                WindowBackground = CHLISE_UI.Background,
-                WindowShadow = CHLISE_UI.OrangeDeep,
-                WindowTopbarTitle = CHLISE_UI.Text,
-                WindowTopbarAuthor = CHLISE_UI.Text,
-                WindowTopbarIcon = CHLISE_UI.OrangeBright,
-                WindowTopbarButtonIcon = CHLISE_UI.OrangeBright,
-                TabBackground = CHLISE_UI.Surface,
-                TabTitle = CHLISE_UI.Text,
-                TabIcon = CHLISE_UI.OrangeBright,
-                ElementBackground = CHLISE_UI.Surface,
-                ElementTitle = CHLISE_UI.Text,
-                ElementDesc = CHLISE_UI.Text,
-                ElementIcon = CHLISE_UI.OrangeBright,
-                PanelBackground = CHLISE_UI.Panel,
-                PanelBackgroundTransparency = 0,
-                LabelBackground = CHLISE_UI.Surface,
-                LabelBackgroundTransparency = 0,
-            })
-            if type(diagnosticWind.SetTheme) == "function" then
-                diagnosticWind:SetTheme("Chlise Claude Orange")
-            end
-            diagnosticTheme = "Chlise Claude Orange"
-        end)
+        local diagnosticTheme = _CHLHelpers.registerClaudeTheme(diagnosticWind)
+            and CHLISE_UI.ThemeName or "Dark"
         local opened, win = pcall(function()
             return diagnosticWind:CreateWindow({
                 Title = "ChliseHub | Diagnostics",
@@ -1390,6 +1443,10 @@ if not ready then
         _CHLHelpers.notifyStep("WindUI diagnostic window", opened and win ~= nil)
         if opened and win then
             env.ChliseHubWindow = win
+            _CHLHelpers.applyClaudeTypography(win.Gui)
+            _CHLHelpers.applyClaudeTypography(diagnosticWind.ScreenGui)
+            _CHLHelpers.applyClaudeTypography(diagnosticWind.DropdownGui)
+            _CHLHelpers.applyClaudeTypography(diagnosticWind.NotificationGui)
             win:OnClose(function()
                 local guard=env.ChliseHubBootGuard
                 if guard then guard.state="stopped";guard.window=nil end
@@ -1765,15 +1822,12 @@ local changingToggle = false
 local lastPlaceAt = 0
 
  function _CHLHelpers.getState()
-    local ok, s = pcall(refs.state)
-
-    if ok and type(s) == "table"
-        and type(s.x) == "number"
-        and type(s.y) == "number"
-        and s.active ~= false then
-        return s
+    local snapshot=_CHLHelpers.stateSnapshot(refs.state)
+    if snapshot and _CHLHelpers.isFiniteStateNumber(snapshot.x)
+        and _CHLHelpers.isFiniteStateNumber(snapshot.y)
+        and snapshot.active~=false then
+        return snapshot
     end
-
     return nil
 end
 
@@ -2657,48 +2711,10 @@ _CHLHelpers.notifyStep("WindUI dimuat", true)
 -- Custom WindUI theme: near-black surfaces with warm Claude-like orange accents.
 -- If this hosted WindUI build does not expose AddTheme/SetTheme, keep the
 -- supported Dark theme while still applying the custom palette to local panels.
-local themeRegistered = pcall(function()
-    assert(type(WindUI.AddTheme) == "function", "WindUI:AddTheme unavailable")
-    WindUI:AddTheme({
-        Name = CHLISE_UI.ThemeName,
-        Accent = CHLISE_UI.Surface,
-        Background = CHLISE_UI.Background,
-        Outline = CHLISE_UI.Outline,
-        Text = CHLISE_UI.Text,
-        Placeholder = CHLISE_UI.Placeholder,
-        Button = CHLISE_UI.OrangeDeep,
-        Icon = CHLISE_UI.OrangeBright,
-        Dialog = CHLISE_UI.Panel,
-        Primary = CHLISE_UI.Orange,
-        Toggle = CHLISE_UI.Orange,
-        Slider = CHLISE_UI.Orange,
-        Checkbox = CHLISE_UI.Orange,
-        WindowBackground = CHLISE_UI.Background,
-        WindowShadow = CHLISE_UI.OrangeDeep,
-        WindowTopbarTitle = CHLISE_UI.Text,
-        WindowTopbarAuthor = CHLISE_UI.Text,
-        WindowTopbarIcon = CHLISE_UI.OrangeBright,
-        WindowTopbarButtonIcon = CHLISE_UI.OrangeBright,
-        TabBackground = CHLISE_UI.Surface,
-        TabTitle = CHLISE_UI.Text,
-        TabIcon = CHLISE_UI.OrangeBright,
-        ElementBackground = CHLISE_UI.Surface,
-        ElementTitle = CHLISE_UI.Text,
-        ElementDesc = CHLISE_UI.Text,
-        ElementIcon = CHLISE_UI.OrangeBright,
-        PanelBackground = CHLISE_UI.Panel,
-        PanelBackgroundTransparency = 0,
-        LabelBackground = CHLISE_UI.Surface,
-        LabelBackgroundTransparency = 0,
-    })
-    if type(WindUI.SetTheme) == "function" then
-        WindUI:SetTheme(CHLISE_UI.ThemeName)
-    end
-    CHLISE_UI.ActiveTheme = CHLISE_UI.ThemeName
-end)
+local themeRegistered,themeError=_CHLHelpers.registerClaudeTheme(WindUI)
 if not themeRegistered then
     CHLISE_UI.ActiveTheme = "Dark"
-    warn("[ChliseHub UI] Custom theme fallback to Dark")
+    warn("[ChliseHub UI] Custom theme fallback to Dark:",themeError)
 end
 
 -- Important: no WindUI:SetParent() here.
@@ -2722,6 +2738,10 @@ end
 
 if Window.Gui then Window.Gui.Parent=playerGui end
 env.ChliseHubWindow = Window
+_CHLHelpers.applyClaudeTypography(Window.Gui)
+_CHLHelpers.applyClaudeTypography(WindUI.ScreenGui)
+_CHLHelpers.applyClaudeTypography(WindUI.DropdownGui)
+_CHLHelpers.applyClaudeTypography(WindUI.NotificationGui)
 if config.StartMinimized then Window:Close() end
 
 do
